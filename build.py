@@ -8,7 +8,7 @@ Pontuação = nota ponderada (fórmula bayesiana, a mesma ideia do Top 250 do IM
 As listas "em alta agora" (recente + em alta + nota alta) ficam no emalta.py.
 
 Dados: bases públicas do IMDb (https://datasets.imdbws.com/, uso pessoal).
-Filmes que ainda estão só no cinema ficam de fora.
+Filmes recentes só entram depois de chegar ao streaming.
 """
 import argparse
 import datetime as dt
@@ -285,16 +285,16 @@ def main():
     altas = {(tipo, slug): emalta.montar(quentes, tipo, generos, hoje)
              for tipo, slug, _nome, generos in EM_ALTA}
     for tipo in ("movie", "series"):  # fonte fora do ar: não publica lista vazia por cima da boa
-        if len(altas[(tipo, "geral")][0]) < 20:
+        if len(altas[(tipo, "geral")][0]) < 10:
             sys.exit(f"poucos títulos em alta ({tipo}): mantendo o que já está publicado")
 
-    # filmes recentes perto do topo: confere se já saíram do cinema
+    # filmes recentes perto do topo: confere se já estão no streaming
     recentes = {}
     for (tipo, _slug), (lista, _info) in rankings.items():
         if tipo == "movie":
-            recentes.update({x["id"]: x["nome"] for _s, x in lista[: ITENS + 100] if x["ano"] >= hoje.year - 1})
-    no_cinema = set() if a.sem_cinema else emalta.so_no_cinema(recentes, hoje)
-    print(f"{len(recentes)} filmes recentes conferidos, {len(no_cinema)} ainda no cinema: fora")
+            recentes.update({x["id"]: x for _s, x in lista[: ITENS + 100] if x["ano"] >= hoje.year - 1})
+    no_cinema = set() if a.sem_cinema else emalta.fora_do_streaming(list(recentes.values()))
+    print(f"{len(recentes)} filmes recentes conferidos, {len(no_cinema)} fora do streaming: não entram")
 
     escolhidos = {}
     for chave, (lista, info) in rankings.items():
@@ -333,11 +333,11 @@ def main():
 
     manifest = {
         "id": ADDON_ID,
-        "version": "1.1.0",
+        "version": "1.1.1",
         "name": ADDON_NAME,
         "description": "🔥 O que está em alta agora, é recente e tem nota alta, somando todas as "
                        "assinaturas. ★ Os melhores de sempre por gênero, pela nota do IMDb e pelo "
-                       "número de votos. Sem filmes que ainda estão só no cinema. Atualizado todo dia.",
+                       "número de votos. Só o que já chegou ao streaming, nada de cinema. Atualizado todo dia.",
         "resources": ["catalog"],
         "types": ["movie", "series"],
         "idPrefixes": ["tt"],

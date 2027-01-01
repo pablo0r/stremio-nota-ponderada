@@ -7,15 +7,16 @@ Três perguntas, nesta ordem:
                      serviço de streaming: TMDB (em alta), Stremio (popular) e Trakt
                      (quem está assistindo).
 
+E uma trava: só entra o que já está num serviço de streaming (fora_do_streaming).
+
 Gênero com poucos títulos afrouxa primeiro o termômetro e depois a janela de tempo
 (DEGRAUS). A nota mínima nunca afrouxa.
 
 Ordem da lista = nota ajustada + PESO_ALTA x termômetro, medido contra o título mais
 quente daquele gênero (senão documentário perderia sempre para blockbuster).
 
-A lista em alta do TMDB e a checagem de lançamento digital vêm de uma configuração do
-AIOMetadata, lida da variável de ambiente AIO_URL. Sem ela, usa só o Cinemeta e a regra
-de dias desde a estreia.
+A lista em alta do TMDB vem de uma configuração do AIOMetadata, lida da variável de
+ambiente AIO_URL. Sem ela, usa só o Cinemeta.
 """
 import concurrent.futures as cf
 import datetime as dt
@@ -23,11 +24,11 @@ import json
 import math
 import os
 import time
-import urllib.parse
 import urllib.request
 
 UA = {"User-Agent": "stremio-nota-ponderada/1.0"}
 CINEMETA = "https://v3-cinemeta.strem.io"
+JUSTWATCH = "https://apis.justwatch.com/graphql"
 
 # --- ajustes ---------------------------------------------------------------
 NOTA_MINIMA = {"movie": 7.0, "series": 7.5}            # nota ajustada
@@ -37,7 +38,9 @@ PESO_ALTA = 2.0         # quanto "estar em alta" pesa contra a nota
 DEGRAUS = ((0.18, 365), (0.10, 365), (0.03, 365), (0.03, 548), (0.01, 730))
 MINIMO_LISTA = 15
 ITENS = 100
-DIAS_CINEMA = 100       # só usado quando não dá para checar o lançamento digital
+PAISES = ("BR", "ES", "US")     # onde estar no streaming conta
+PAISES_CINEMA = ("BR", "ES")    # em cartaz aqui = não entra (nos EUA o dado inclui reprise antiga)
+STREAMING = {"FLATRATE", "FLATRATE_AND_BUY", "FREE", "ADS"}
 PAGINAS_TMDB = 30
 
 GENEROS_CINEMETA = ["Action", "Adventure", "Animation", "Biography", "Comedy", "Crime",
@@ -45,10 +48,12 @@ GENEROS_CINEMETA = ["Action", "Adventure", "Animation", "Biography", "Comedy", "
                     "Romance", "Sci-Fi", "Thriller", "War"]
 
 
-def _get(url, tentativas=3):
+def _get(url, corpo=None, tentativas=3):
+    dados = json.dumps(corpo).encode() if corpo else None
+    cabecalho = {**UA, "Content-Type": "application/json"} if corpo else UA
     for n in range(tentativas):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=40) as r:
+            with urllib.request.urlopen(urllib.request.Request(url, data=dados, headers=cabecalho), timeout=40) as r:
                 return json.load(r)
         except Exception:
             if n == tentativas - 1:
@@ -73,36 +78,52 @@ def _calor(posicao, total):
     return max(0.0, 1 - math.log(posicao) / math.log(total + 1)) if posicao else 0.0
 
 
-# --- lançamento digital ------------------------------------------------------
-_digital = {}
+# --- já está no streaming? ------------------------------------------------------
+_no_streaming = {}
 
 
-def so_no_cinema(filmes, hoje):
-    """Ids dos filmes que ainda não saíram em digital, disco ou TV.
+def fora_do_streaming(titulos):
+    """Ids dos títulos que não dá para confirmar num serviço de streaming (fonte: JustWatch).
 
-    filmes: {id: nome original}. Quem estreou há mais de 1 ano passa direto.
+    titulos: dicts com id, tipo, nome e, se houver, nome_br. Vale assinatura ou grátis em
+    algum dos PAISES; aluguel ou compra não vale. Em cartaz num dos PAISES_CINEMA não passa,
+    mesmo que já esteja em algum streaming.
     """
-    aio = _aio()
+    ofertas = " ".join(f"{p}: offers(country: {p}, platform: WEB) {{ monetizationType }}" for p in PAISES)
+    consulta = ("query($q: String!, $c: Country!, $t: [ObjectType!]) { popularTitles(country: $c, first: 10, "
+                "filter: {searchQuery: $q, objectTypes: $t}) { edges { node { ... on MovieOrShow { "
+                + ofertas + ' content(country: US, language: "en") { externalIds { imdbId } } } } } } }')
 
-    def um(item):
-        tt, nome = item
-        if tt in _digital:
-            return tt, _digital[tt]
-        meta = (_get(f"{CINEMETA}/meta/movie/{tt}.json") or {}).get("meta") or {}
-        lanc = _data(meta.get("released"))
-        if lanc and lanc > hoje:
-            return tt, False
-        if lanc and lanc <= hoje - dt.timedelta(days=365):
-            return tt, True
-        if aio:
-            r = _get(f"{aio}/catalog/movie/search.movie/search={urllib.parse.quote(nome, safe='')}.json")
-            if r is not None:
-                return tt, any((m.get("imdb_id") or m.get("id")) == tt for m in r.get("metas") or [])
-        return tt, bool(lanc and lanc <= hoje - dt.timedelta(days=DIAS_CINEMA))
+    def buscar(nome, pais, tipo):
+        corpo = {"query": consulta, "variables": {"q": nome, "c": pais, "t": ["MOVIE" if tipo == "movie" else "SHOW"]}}
+        r = _get(JUSTWATCH, corpo)
+        if r is None or r.get("errors"):
+            return None
+        return [e["node"] for e in ((r.get("data") or {}).get("popularTitles") or {}).get("edges") or []]
 
-    with cf.ThreadPoolExecutor(8) as ex:
-        _digital.update(ex.map(um, sorted(filmes.items())))
-    return {tt for tt in filmes if not _digital[tt]}
+    def um(x):
+        """True/False, ou None se a fonte falhou."""
+        falhou = False
+        for nome, pais in ((x["nome"], "US"), (x.get("nome_br"), "BR"), (x["nome"], "BR")):
+            nos = buscar(nome, pais, x["tipo"]) if nome else []
+            falhou = falhou or nos is None
+            for n in nos or []:
+                if ((n.get("content") or {}).get("externalIds") or {}).get("imdbId") != x["id"]:
+                    continue
+                tem = {p: {o["monetizationType"] for o in n.get(p) or []} for p in PAISES}
+                if any("CINEMA" in tem[p] for p in PAISES_CINEMA):
+                    return x["id"], False
+                return x["id"], any(tem[p] & STREAMING for p in PAISES)
+        return x["id"], None if falhou else False
+
+    novos = [x for x in titulos if x["id"] not in _no_streaming]
+    with cf.ThreadPoolExecutor(6) as ex:
+        r = dict(ex.map(um, novos))
+    falhas = [tt for tt, v in r.items() if v is None]
+    if len(falhas) > max(3, len(novos) * 0.1):  # sem confirmação, melhor manter o que já está no ar
+        raise SystemExit(f"JustWatch falhou em {len(falhas)} de {len(novos)}: mantendo o que já está publicado")
+    _no_streaming.update(r)
+    return {x["id"] for x in titulos if not _no_streaming[x["id"]]}
 
 
 # --- termômetros ---------------------------------------------------------------
@@ -134,7 +155,6 @@ def coletar():
             if fonte == "tmdb":
                 d["tmdb"] = min(d.get("tmdb", 10 ** 6), skip + i + 1)
                 d["nome"], d["poster"] = m.get("name"), m.get("poster")
-                _digital.setdefault(tt, True) if tipo == "movie" else None  # já vem filtrada
             else:
                 if g is None:
                     d["stremio"] = min(d.get("stremio", 10 ** 6), skip + i + 1)
@@ -185,10 +205,10 @@ def candidatos(titulos, hoje):
     for x in lista:
         if x["tipo"] == "series":
             x["data"] = episodios.get(x["id"])
-    lista = [x for x in lista if x["data"] and x["data"] >= hoje - dt.timedelta(days=DEGRAUS[-1][1])]
-    fora = so_no_cinema({x["id"]: x["nome"] for x in lista if x["tipo"] == "movie"}, hoje)
+    lista = [x for x in lista if x["data"] and hoje >= x["data"] >= hoje - dt.timedelta(days=DEGRAUS[-1][1])]
+    fora = fora_do_streaming(lista)
     lista = [x for x in lista if x["id"] not in fora]
-    return lista, {"avaliados": len(pool), "aprovados": len(lista), "no_cinema": len(fora)}
+    return lista, {"avaliados": len(pool), "aprovados": len(lista), "fora_do_streaming": len(fora)}
 
 
 def montar(lista, tipo, generos, hoje):
