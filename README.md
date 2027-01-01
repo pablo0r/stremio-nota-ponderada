@@ -19,8 +19,8 @@ A ordem soma a nota ajustada com o termômetro, medido dentro do gênero. Gêner
 
 ## Como funciona
 
-- **Só streaming:** tudo que está em 🔥 e todo filme recente em ★ precisa estar num serviço de assinatura ou grátis no Brasil, na Espanha ou nos EUA (dados do JustWatch). Aluguel ou compra não conta. Filme em cartaz no Brasil ou na Espanha não entra, nem o que não dá para confirmar.
-- **Dados:** bases públicas do IMDb (datasets.imdbws.com, uso pessoal e não comercial), JustWatch, Cinemeta e uma configuração do AIOMetadata.
+- **Só streaming:** tudo que está em 🔥 e todo filme recente em ★ precisa ter aparecido num serviço de assinatura (Netflix, HBO Max, Disney+, Prime Video, Apple TV+, Paramount+ e outros, pelo addon Streaming Catalogs). Aluguel, compra ou cinema não conta, e o que não dá para confirmar não entra. `streaming.json` guarda a base conferida em 01/01/2027 e os filmes que estavam em cartaz naquele dia, que esperam 180 dias da estreia.
+- **Dados:** bases públicas do IMDb (datasets.imdbws.com, uso pessoal e não comercial), Streaming Catalogs, Cinemeta e uma configuração do AIOMetadata.
 - **Atualização:** todo dia pelo GitHub Actions, publicado no GitHub Pages (branch `gh-pages`). Se uma fonte falhar, o que já está publicado fica como está.
 - **Segredo `AIO_URL`:** endereço do manifest do AIOMetadata, de onde vem o "em alta" do TMDB. Sem ele, o addon usa só o Cinemeta.
 

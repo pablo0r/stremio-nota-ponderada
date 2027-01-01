@@ -24,11 +24,13 @@ import json
 import math
 import os
 import time
+import urllib.error
 import urllib.request
 
 UA = {"User-Agent": "stremio-nota-ponderada/1.0"}
 CINEMETA = "https://v3-cinemeta.strem.io"
-JUSTWATCH = "https://apis.justwatch.com/graphql"
+STREAMING = "https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club"  # addon Streaming Catalogs
+PUBLICADO = "https://pablo0r.github.io/stremio-nota-ponderada/streaming.json"
 
 # --- ajustes ---------------------------------------------------------------
 NOTA_MINIMA = {"movie": 7.0, "series": 7.5}            # nota ajustada
@@ -38,22 +40,22 @@ PESO_ALTA = 2.0         # quanto "estar em alta" pesa contra a nota
 DEGRAUS = ((0.18, 365), (0.10, 365), (0.03, 365), (0.03, 548), (0.01, 730))
 MINIMO_LISTA = 15
 ITENS = 100
-PAISES = ("BR", "ES", "US")     # onde estar no streaming conta
-PAISES_CINEMA = ("BR", "ES")    # em cartaz aqui = não entra (nos EUA o dado inclui reprise antiga)
-STREAMING = {"FLATRATE", "FLATRATE_AND_BUY", "FREE", "ADS"}
 PAGINAS_TMDB = 30
+# catálogos que contam como "já está no streaming" (sem Sky, que mistura filme de cinema)
+SERVICOS = {
+    "movie": ["nfx", "hbm", "dnp", "amp", "atp", "pmp", "hlu", "pcp", "cru", "mbi", "stz", "gop"],
+    "series": ["nfx", "hbm", "dnp", "amp", "atp", "pmp", "hlu", "pcp", "cru", "stz", "gop", "bbc", "itv", "al4"],
+}
 
 GENEROS_CINEMETA = ["Action", "Adventure", "Animation", "Biography", "Comedy", "Crime",
                     "Documentary", "Drama", "Fantasy", "History", "Horror", "Mystery",
                     "Romance", "Sci-Fi", "Thriller", "War"]
 
 
-def _get(url, corpo=None, tentativas=3):
-    dados = json.dumps(corpo).encode() if corpo else None
-    cabecalho = {**UA, "Content-Type": "application/json"} if corpo else UA
+def _get(url, tentativas=3):
     for n in range(tentativas):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, data=dados, headers=cabecalho), timeout=40) as r:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=40) as r:
                 return json.load(r)
         except Exception:
             if n == tentativas - 1:
@@ -79,51 +81,46 @@ def _calor(posicao, total):
 
 
 # --- já está no streaming? ------------------------------------------------------
-_no_streaming = {}
+_base = {}
 
 
-def fora_do_streaming(titulos):
-    """Ids dos títulos que não dá para confirmar num serviço de streaming (fonte: JustWatch).
+def carregar_base():
+    """Confirmados até ontem: os do repositório (conferidos à mão) + os do site publicado."""
+    if _base:
+        return _base
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "streaming.json"), encoding="utf-8") as f:
+        inicial = json.load(f)
+    _base.update(ok=set(inicial["ok"]), espera=inicial["espera"])
+    try:
+        with urllib.request.urlopen(urllib.request.Request(PUBLICADO, headers=UA), timeout=40) as r:
+            _base["ok"] |= set(json.load(r)["ok"])
+    except urllib.error.HTTPError as e:
+        if e.code != 404:  # 404 = primeira vez; outro erro = não dá para saber o que já foi confirmado
+            raise SystemExit(f"não consegui ler os confirmados ({e.code}): mantendo o que já está publicado")
+    _base["hoje"] = {}
+    tarefas = [(t, s) for t, servicos in SERVICOS.items() for s in servicos]
+    with cf.ThreadPoolExecutor(4) as ex:
+        for (t, _s), r in zip(tarefas, ex.map(lambda a: _get(f"{STREAMING}/catalog/{a[0]}/{a[1]}.json"), tarefas)):
+            _base["hoje"].setdefault(t, set()).update(m.get("id") for m in (r or {}).get("metas") or [])
+    return _base
 
-    titulos: dicts com id, tipo, nome e, se houver, nome_br. Vale assinatura ou grátis em
-    algum dos PAISES; aluguel ou compra não vale. Em cartaz num dos PAISES_CINEMA não passa,
-    mesmo que já esteja em algum streaming.
+
+def fora_do_streaming(titulos, hoje):
+    """Ids dos títulos que não dá para confirmar num serviço de assinatura.
+
+    Confirmado uma vez, fica confirmado. Título novo precisa aparecer no catálogo de um dos
+    SERVICOS. Os da "espera" estavam em cartaz quando foram conferidos: só depois da data.
     """
-    ofertas = " ".join(f"{p}: offers(country: {p}, platform: WEB) {{ monetizationType }}" for p in PAISES)
-    consulta = ("query($q: String!, $c: Country!, $t: [ObjectType!]) { popularTitles(country: $c, first: 10, "
-                "filter: {searchQuery: $q, objectTypes: $t}) { edges { node { ... on MovieOrShow { "
-                + ofertas + ' content(country: US, language: "en") { externalIds { imdbId } } } } } } }')
-
-    def buscar(nome, pais, tipo):
-        corpo = {"query": consulta, "variables": {"q": nome, "c": pais, "t": ["MOVIE" if tipo == "movie" else "SHOW"]}}
-        r = _get(JUSTWATCH, corpo)
-        if r is None or r.get("errors"):
-            return None
-        return [e["node"] for e in ((r.get("data") or {}).get("popularTitles") or {}).get("edges") or []]
-
-    def um(x):
-        """True/False, ou None se a fonte falhou."""
-        falhou = False
-        for nome, pais in ((x["nome"], "US"), (x.get("nome_br"), "BR"), (x["nome"], "BR")):
-            nos = buscar(nome, pais, x["tipo"]) if nome else []
-            falhou = falhou or nos is None
-            for n in nos or []:
-                if ((n.get("content") or {}).get("externalIds") or {}).get("imdbId") != x["id"]:
-                    continue
-                tem = {p: {o["monetizationType"] for o in n.get(p) or []} for p in PAISES}
-                if any("CINEMA" in tem[p] for p in PAISES_CINEMA):
-                    return x["id"], False
-                return x["id"], any(tem[p] & STREAMING for p in PAISES)
-        return x["id"], None if falhou else False
-
-    novos = [x for x in titulos if x["id"] not in _no_streaming]
-    with cf.ThreadPoolExecutor(6) as ex:
-        r = dict(ex.map(um, novos))
-    falhas = [tt for tt, v in r.items() if v is None]
-    if len(falhas) > max(3, len(novos) * 0.1):  # sem confirmação, melhor manter o que já está no ar
-        raise SystemExit(f"JustWatch falhou em {len(falhas)} de {len(novos)}: mantendo o que já está publicado")
-    _no_streaming.update(r)
-    return {x["id"] for x in titulos if not _no_streaming[x["id"]]}
+    base, fora = carregar_base(), set()
+    for x in titulos:
+        tt = x["id"]
+        if tt in base["ok"]:
+            continue
+        if tt in base["hoje"].get(x["tipo"], ()) and hoje.isoformat() >= base["espera"].get(tt, ""):
+            base["ok"].add(tt)
+        else:
+            fora.add(tt)
+    return fora
 
 
 # --- termômetros ---------------------------------------------------------------
@@ -206,7 +203,7 @@ def candidatos(titulos, hoje):
         if x["tipo"] == "series":
             x["data"] = episodios.get(x["id"])
     lista = [x for x in lista if x["data"] and hoje >= x["data"] >= hoje - dt.timedelta(days=DEGRAUS[-1][1])]
-    fora = fora_do_streaming(lista)
+    fora = fora_do_streaming(lista, hoje)
     lista = [x for x in lista if x["id"] not in fora]
     return lista, {"avaliados": len(pool), "aprovados": len(lista), "fora_do_streaming": len(fora)}
 

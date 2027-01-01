@@ -293,7 +293,7 @@ def main():
     for (tipo, _slug), (lista, _info) in rankings.items():
         if tipo == "movie":
             recentes.update({x["id"]: x for _s, x in lista[: ITENS + 100] if x["ano"] >= hoje.year - 1})
-    no_cinema = set() if a.sem_cinema else emalta.fora_do_streaming(list(recentes.values()))
+    no_cinema = set() if a.sem_cinema else emalta.fora_do_streaming(list(recentes.values()), hoje)
     print(f"{len(recentes)} filmes recentes conferidos, {len(no_cinema)} fora do streaming: não entram")
 
     escolhidos = {}
@@ -306,6 +306,7 @@ def main():
 
     if os.path.exists(a.out):
         shutil.rmtree(a.out)
+    gravar(os.path.join(a.out, "streaming.json"), {"ok": sorted(emalta.carregar_base()["ok"])})
     stats = {"gerado_em": hoje.isoformat(), "em_alta": info_alta, "catalogos": {}}
 
     fogo = []
@@ -333,7 +334,7 @@ def main():
 
     manifest = {
         "id": ADDON_ID,
-        "version": "1.1.1",
+        "version": "1.1.2",
         "name": ADDON_NAME,
         "description": "🔥 O que está em alta agora, é recente e tem nota alta, somando todas as "
                        "assinaturas. ★ Os melhores de sempre por gênero, pela nota do IMDb e pelo "

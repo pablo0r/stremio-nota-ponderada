@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["build.py", "emalta.py", "index.html", ".github/workflows/build.yml"]
+    paths: ["build.py", "emalta.py", "streaming.json", "index.html", ".github/workflows/build.yml"]
 
 permissions:
   contents: write
