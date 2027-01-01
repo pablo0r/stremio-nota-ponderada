@@ -5,11 +5,12 @@ pontuação que junta a nota do IMDb e o número de votos.
 Pontuação = nota ponderada (fórmula bayesiana, a mesma ideia do Top 250 do IMDb)
           + bônus pequeno para quem tem muito mais votos que o normal do gênero.
 
+As listas "em alta agora" (recente + em alta + nota alta) ficam no emalta.py.
+
 Dados: bases públicas do IMDb (https://datasets.imdbws.com/, uso pessoal).
-Filmes que ainda estão só no cinema ficam de fora (data de lançamento pelo Cinemeta).
+Filmes que ainda estão só no cinema ficam de fora.
 """
 import argparse
-import concurrent.futures as cf
 import datetime as dt
 import gzip
 import io
@@ -17,10 +18,14 @@ import json
 import math
 import os
 import shutil
+import sys
+import unicodedata
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import emalta  # noqa: E402
+
 IMDB = "https://datasets.imdbws.com/"
-CINEMETA = "https://v3-cinemeta.strem.io/meta/movie/{}.json"
 POSTER = "https://images.metahub.space/poster/medium/{}/img"
 UA = {"User-Agent": "stremio-nota-ponderada/1.0"}
 
@@ -32,7 +37,6 @@ PERCENTIL_M = 0.90    # "votos de confiança" = percentil 90 dos votos do gêner
 BONUS_POP = 0.25      # bônus por cada 10x de votos acima dos votos de confiança
 ITENS = 200           # títulos por catálogo (2 páginas de 100)
 PAGINA = 100
-DIAS_CINEMA = 100     # filme lançado há menos que isso (sem data de digital) = ainda no cinema
 PISO = {("movie", False): 1000, ("series", False): 500,
         ("movie", True): 300, ("series", True): 200}  # (tipo, é documentário)
 
@@ -87,6 +91,29 @@ CATALOGOS = [
     ("series", "guerra-historia", "Guerra e história", ["War", "History"], False),
     ("series", "familia", "Família", ["Family"], False),
     ("series", "biografia", "Biografia", ["Biography"], False),
+]
+# listas "em alta agora": (tipo, slug, nome, gêneros do IMDb ou None = todos)
+EM_ALTA = [
+    ("movie", "geral", "Em alta", None),
+    ("series", "geral", "Em alta", None),
+    ("movie", "drama", "Drama", ["Drama"]),
+    ("series", "drama", "Drama", ["Drama"]),
+    ("movie", "acao-aventura", "Ação e aventura", ["Action", "Adventure"]),
+    ("series", "acao-aventura", "Ação e aventura", ["Action", "Adventure"]),
+    ("movie", "comedia", "Comédia", ["Comedy"]),
+    ("series", "comedia", "Comédia", ["Comedy"]),
+    ("movie", "suspense-crime", "Suspense, crime e mistério", ["Thriller", "Crime", "Mystery"]),
+    ("series", "suspense-crime", "Suspense, crime e mistério", ["Thriller", "Crime", "Mystery"]),
+    ("movie", "ficcao-fantasia", "Ficção científica e fantasia", ["Sci-Fi", "Fantasy"]),
+    ("series", "ficcao-fantasia", "Ficção científica e fantasia", ["Sci-Fi", "Fantasy"]),
+    ("movie", "documentario", "Documentários", ["Documentary"]),
+    ("series", "documentario", "Documentários", ["Documentary"]),
+    ("movie", "animacao", "Animação", ["Animation"]),
+    ("series", "animacao", "Animação", ["Animation"]),
+    ("movie", "terror", "Terror", ["Horror"]),
+    ("series", "terror", "Terror", ["Horror"]),
+    ("movie", "romance", "Romance", ["Romance"]),
+    ("series", "romance", "Romance", ["Romance"]),
 ]
 OPCAO_DESCOBRIR = "Todos"  # catálogos "só no Descobrir" usam um filtro obrigatório com esta opção
 
@@ -156,33 +183,6 @@ def ranquear(titulos, tipo, generos):
     return pontuados, {"m": m, "media": round(c, 3), "titulos": len(pool), "piso": piso}
 
 
-def _data(txt):
-    if not txt:
-        return None
-    try:
-        return dt.date.fromisoformat(txt[:10])
-    except ValueError:
-        return None
-
-
-def checar_cinema(ids, hoje):
-    """Devolve o conjunto de filmes recentes que ainda NÃO saíram do cinema (ou sem dados)."""
-    def um(tt):
-        try:
-            req = urllib.request.Request(CINEMETA.format(tt), headers=UA)
-            meta = json.load(urllib.request.urlopen(req, timeout=30)).get("meta") or {}
-        except Exception:
-            return tt, False
-        dvd, lanc = _data(meta.get("dvdRelease")), _data(meta.get("released"))
-        if dvd and dvd <= hoje:
-            return tt, True
-        if lanc and lanc <= hoje - dt.timedelta(days=DIAS_CINEMA):
-            return tt, True
-        return tt, False
-    with cf.ThreadPoolExecutor(8) as ex:
-        return {tt for tt, ok in ex.map(um, sorted(ids)) if not ok}
-
-
 def nomes_ptbr(data_dir, ids):
     """Título brasileiro (região BR) de cada id, pela base title.akas do IMDb."""
     melhor = {}
@@ -206,27 +206,55 @@ def nomes_ptbr(data_dir, ids):
 
 def votos_txt(v):
     if v >= 1_000_000:
-        return f"{v / 1_000_000:.1f}".replace(".", ",") + " mi"
+        return f"{v / 1_000_000:.1f}".replace(".", ",") + " mi de"
     if v >= 1000:
         return f"{round(v / 1000)} mil"
     return str(v)
 
 
-def meta_preview(x, s, nomes):
+def latino(txt):
+    """Falso para nomes em outro alfabeto (coreano, japonês...), que não servem na tela."""
+    return bool(txt) and all("LATIN" in unicodedata.name(c, "") for c in txt if c.isalpha())
+
+
+def meta_preview(x, nomes, resumo):
     nota = f"{x['nota']:.1f}"
     ano = str(x["ano"]) + (f"–{x['fim']}" if x["tipo"] == "series" and x.get("fim") else "")
+    nome_br = x.get("nome_br") if latino(x.get("nome_br")) else None
     return {
         "id": x["id"],
         "type": x["tipo"],
-        "name": nomes.get(x["id"], x["nome"]),
-        "poster": POSTER.format(x["id"]),
+        "name": nomes.get(x["id"]) or nome_br or x["nome"],
+        "poster": x.get("poster") or POSTER.format(x["id"]),
         "posterShape": "poster",
         "imdbRating": nota,
         "releaseInfo": ano,
         "genres": [GENERO_PT.get(g, g) for g in sorted(x["generos"])],
-        "description": f"IMDb {nota.replace('.', ',')} · {votos_txt(x['votos'])} de votos · "
-                       f"pontuação {f'{s:.2f}'.replace('.', ',')}",
+        "description": f"IMDb {nota.replace('.', ',')} · {votos_txt(x['votos'])} votos · {resumo}",
     }
+
+
+def resumo_nota(s):
+    return f"pontuação {f'{s:.2f}'.replace('.', ',')}"
+
+
+def resumo_alta(x):
+    que = "estreou" if x["tipo"] == "movie" else "último episódio"
+    return f"{que} em {x['data'].strftime('%d/%m/%Y')} · em alta: {round(x['calor'] * 100)}/100"
+
+
+def gravar_catalogo(out, tipo, cid, metas, no_inicio=True):
+    """Páginas de 100 + uma vazia no fim. Fora da tela inicial, o filtro de gênero é obrigatório."""
+    base = os.path.join(out, "catalog", tipo)
+    paginas = [metas[i:i + PAGINA] for i in range(0, max(len(metas), 1), PAGINA)] + [[]]
+    for n, pag in enumerate(paginas):
+        skip = n * PAGINA
+        arqs = [f"{cid}/skip={skip}.json" if skip else f"{cid}.json"]
+        if not no_inicio:
+            g = f"genre={OPCAO_DESCOBRIR}"
+            arqs += [f"{cid}/{g}&skip={skip}.json", f"{cid}/skip={skip}&{g}.json"] if skip else [f"{cid}/{g}.json"]
+        for arq in arqs:
+            gravar(os.path.join(base, arq), {"metas": pag})
 
 
 def gravar(caminho, obj):
@@ -251,55 +279,65 @@ def main():
     for tipo, slug, nome, generos, inicio in CATALOGOS:
         rankings[(tipo, slug)] = ranquear(titulos, tipo, generos)
 
+    # em alta agora
+    quentes, info_alta = emalta.candidatos(titulos, hoje)
+    print(f"em alta: {info_alta}")
+    altas = {(tipo, slug): emalta.montar(quentes, tipo, generos, hoje)
+             for tipo, slug, _nome, generos in EM_ALTA}
+    for tipo in ("movie", "series"):  # fonte fora do ar: não publica lista vazia por cima da boa
+        if len(altas[(tipo, "geral")][0]) < 20:
+            sys.exit(f"poucos títulos em alta ({tipo}): mantendo o que já está publicado")
+
     # filmes recentes perto do topo: confere se já saíram do cinema
-    recentes = set()
+    recentes = {}
     for (tipo, _slug), (lista, _info) in rankings.items():
         if tipo == "movie":
-            recentes |= {x["id"] for _s, x in lista[: ITENS + 100] if x["ano"] >= hoje.year - 1}
-    no_cinema = set() if a.sem_cinema else checar_cinema(recentes, hoje)
+            recentes.update({x["id"]: x["nome"] for _s, x in lista[: ITENS + 100] if x["ano"] >= hoje.year - 1})
+    no_cinema = set() if a.sem_cinema else emalta.so_no_cinema(recentes, hoje)
     print(f"{len(recentes)} filmes recentes conferidos, {len(no_cinema)} ainda no cinema: fora")
 
     escolhidos = {}
     for chave, (lista, info) in rankings.items():
         escolhidos[chave] = [(s, x) for s, x in lista if x["id"] not in no_cinema][:ITENS]
     ids = {x["id"] for lst in escolhidos.values() for _s, x in lst}
+    ids |= {x["id"] for lst, _degrau in altas.values() for x in lst}
     nomes = {} if a.sem_nomes_br else nomes_ptbr(a.data, ids)
     print(f"{len(ids)} títulos nos catálogos, {len(nomes)} com nome em português")
 
     if os.path.exists(a.out):
         shutil.rmtree(a.out)
-    catalogos_manifest, stats = [], {"gerado_em": hoje.isoformat(), "catalogos": {}}
+    stats = {"gerado_em": hoje.isoformat(), "em_alta": info_alta, "catalogos": {}}
+
+    fogo = []
+    for tipo, slug, nome, generos in EM_ALTA:
+        cid, (lista, degrau) = f"np.alta.{tipo}.{slug}", altas[(tipo, slug)]
+        metas = [meta_preview(x, nomes, resumo_alta(x)) for x in lista]
+        gravar_catalogo(a.out, tipo, cid, metas)
+        fogo.append({"type": tipo, "id": cid, "name": f"🔥 {nome}", "extra": [{"name": "skip"}]})
+        stats["catalogos"][cid] = {"itens": len(metas), "alta_minima": degrau[0], "janela_dias": degrau[1],
+                                   "top5": [m["name"] for m in metas[:5]]}
+
+    estrela = []
     for tipo, slug, nome, generos, inicio in CATALOGOS:
         cid = f"np.{tipo}.{slug}"
         extra = [{"name": "skip"}] if inicio else [
             {"name": "genre", "options": [OPCAO_DESCOBRIR], "isRequired": True}, {"name": "skip"}]
-        catalogos_manifest.append({"type": tipo, "id": cid, "name": f"★ {nome}", "extra": extra})
-        metas = [meta_preview(x, s, nomes) for s, x in escolhidos[(tipo, slug)]]
-        paginas = [metas[i:i + PAGINA] for i in range(0, max(len(metas), 1), PAGINA)] + [[]]
-        base = os.path.join(a.out, "catalog", tipo)
-        for n, pag in enumerate(paginas):
-            skip = n * PAGINA
-            nomes_arq = []
-            if inicio:
-                nomes_arq.append(f"{cid}.json" if skip == 0 else f"{cid}/skip={skip}.json")
-            else:
-                g = f"genre={OPCAO_DESCOBRIR}"
-                nomes_arq += [f"{cid}/{g}.json"] if skip == 0 else [
-                    f"{cid}/{g}&skip={skip}.json", f"{cid}/skip={skip}&{g}.json"]
-                nomes_arq.append(f"{cid}.json" if skip == 0 else f"{cid}/skip={skip}.json")
-            for arq in nomes_arq:
-                gravar(os.path.join(base, arq), {"metas": pag})
-        info = rankings[(tipo, slug)][1]
-        stats["catalogos"][cid] = {**info, "itens": len(metas),
+        estrela.append({"type": tipo, "id": cid, "name": f"★ {nome}", "extra": extra})
+        metas = [meta_preview(x, nomes, resumo_nota(s)) for s, x in escolhidos[(tipo, slug)]]
+        gravar_catalogo(a.out, tipo, cid, metas, inicio)
+        stats["catalogos"][cid] = {**rankings[(tipo, slug)][1], "itens": len(metas),
                                    "top5": [m["name"] for m in metas[:5]]}
+
+    # tela inicial: os 4 gerais, depois os gêneros em alta, depois os gêneros de sempre
+    catalogos_manifest = fogo[:2] + estrela[:2] + fogo[2:] + estrela[2:]
 
     manifest = {
         "id": ADDON_ID,
-        "version": "1.0.0",
+        "version": "1.1.0",
         "name": ADDON_NAME,
-        "description": "Filmes e séries por gênero, ordenados por uma pontuação que junta a nota "
-                       "do IMDb e o número de votos. Sem filmes que ainda estão só no cinema. "
-                       "Atualizado toda semana.",
+        "description": "🔥 O que está em alta agora, é recente e tem nota alta, somando todas as "
+                       "assinaturas. ★ Os melhores de sempre por gênero, pela nota do IMDb e pelo "
+                       "número de votos. Sem filmes que ainda estão só no cinema. Atualizado todo dia.",
         "resources": ["catalog"],
         "types": ["movie", "series"],
         "idPrefixes": ["tt"],

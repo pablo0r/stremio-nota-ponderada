@@ -2,11 +2,11 @@ name: Atualizar catálogos
 
 on:
   schedule:
-    - cron: "0 7 * * 1"   # toda segunda, 4h no horário de Brasília
+    - cron: "0 7 * * *"   # todo dia, 4h no horário de Brasília
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["build.py", "index.html", ".github/workflows/build.yml"]
+    paths: ["build.py", "emalta.py", "index.html", ".github/workflows/build.yml"]
 
 permissions:
   contents: write
@@ -28,6 +28,8 @@ jobs:
           python-version: "3.12"
 
       - name: Gerar catálogos
+        env:
+          AIO_URL: ${{ secrets.AIO_URL }}
         run: python build.py --out site
 
       - name: Publicar na branch gh-pages
