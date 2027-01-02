@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nota Ponderada IMDb — addon do Stremio</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 48px auto; padding: 0 20px; line-height: 1.5; color: #222; }
+  a.botao { display: inline-block; background: #7b5bf5; color: #fff; padding: 10px 18px; border-radius: 8px; text-decoration: none; }
+  code { background: #f2f2f2; padding: 2px 6px; border-radius: 4px; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Nota Ponderada IMDb</h1>
+<p>Addon de catálogos para o Stremio: 🔥 o que está em alta agora, é recente e tem nota alta; ★ os melhores de sempre por gênero, pela nota do IMDb e pelo número de votos. Filmes recentes só entram depois de chegar ao streaming. As listas são refeitas todo dia.</p>
+<p><a class="botao" id="instalar" href="#">Instalar no Stremio</a></p>
+<p>Ou cole este endereço em Addons → buscar: <code id="url"></code></p>
+<script>
+  var u = new URL('manifest.json', location.href).href;
+  document.getElementById('url').textContent = u;
+  document.getElementById('instalar').href = u.replace(/^https?:/, 'stremio:');
+</script>
+</body>
+</html>
